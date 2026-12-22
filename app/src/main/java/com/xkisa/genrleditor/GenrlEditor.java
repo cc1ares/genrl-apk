@@ -1,8 +1,13 @@
 package com.xkisa.genrleditor;
 
+import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.net.Uri;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -37,6 +42,11 @@ public class GenrlEditor {
         public int pakIndex;
         public int bankIndexInPak;
         public List<SoundEntry> sounds = new ArrayList<>();
+    }
+
+    public static class DecodedAudio {
+        public byte[] pcmMono16;
+        public int sampleRate;
     }
 
     private final List<byte[]> rawLookupRecords = new ArrayList<>();
@@ -188,6 +198,123 @@ public class GenrlEditor {
         }
     }
 
+    public static DecodedAudio decodeAnyAudioToMonoPcm16(Context ctx, Uri uri) throws IOException {
+        MediaExtractor extractor = new MediaExtractor();
+        MediaCodec codec = null;
+        try {
+            extractor.setDataSource(ctx, uri, null);
+            int trackIndex = -1;
+            MediaFormat format = null;
+            String mime = null;
+
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                MediaFormat f = extractor.getTrackFormat(i);
+                String m = f.getString(MediaFormat.KEY_MIME);
+                if (m != null && m.startsWith("audio/")) {
+                    trackIndex = i;
+                    format = f;
+                    mime = m;
+                    break;
+                }
+            }
+            if (trackIndex < 0 || format == null) {
+                throw new IOException("Track audio tidak ditemukan di file ini.");
+            }
+
+            extractor.selectTrack(trackIndex);
+            int sampleRate = format.containsKey(MediaFormat.KEY_SAMPLE_RATE)
+                    ? format.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 22050;
+            int channels = format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
+                    ? format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 1;
+
+            codec = MediaCodec.createDecoderByType(mime);
+            codec.configure(format, null, null, 0);
+            codec.start();
+
+            ByteArrayOutputStream rawOut = new ByteArrayOutputStream();
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            boolean inputDone = false;
+            boolean outputDone = false;
+
+            while (!outputDone) {
+                if (!inputDone) {
+                    int inIdx = codec.dequeueInputBuffer(10000);
+                    if (inIdx >= 0) {
+                        ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                        if (inBuf != null) {
+                            int sampleSize = extractor.readSampleData(inBuf, 0);
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                                inputDone = true;
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.getSampleTime(), 0);
+                                extractor.advance();
+                            }
+                        }
+                    }
+                }
+
+                int outIdx = codec.dequeueOutputBuffer(info, 10000);
+                if (outIdx >= 0) {
+                    ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
+                    if (outBuf != null && info.size > 0) {
+                        byte[] chunk = new byte[info.size];
+                        outBuf.position(info.offset);
+                        outBuf.limit(info.offset + info.size);
+                        outBuf.get(chunk);
+                        rawOut.write(chunk);
+                    }
+                    codec.releaseOutputBuffer(outIdx, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true;
+                    }
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat outFmt = codec.getOutputFormat();
+                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    }
+                    if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    }
+                }
+            }
+
+            byte[] pcm = rawOut.toByteArray();
+            if (channels > 1) {
+                pcm = downmixToMono16(pcm, channels);
+            }
+
+            DecodedAudio res = new DecodedAudio();
+            res.pcmMono16 = pcm;
+            res.sampleRate = sampleRate;
+            return res;
+        } finally {
+            if (codec != null) {
+                try { codec.stop(); } catch (Exception ignored) {}
+                try { codec.release(); } catch (Exception ignored) {}
+            }
+            try { extractor.release(); } catch (Exception ignored) {}
+        }
+    }
+
+    private static byte[] downmixToMono16(byte[] pcm, int channels) {
+        int frameBytes = channels * 2;
+        int frames = pcm.length / frameBytes;
+        byte[] mono = new byte[frames * 2];
+        for (int i = 0; i < frames; i++) {
+            int sum = 0;
+            for (int c = 0; c < channels; c++) {
+                int pos = i * frameBytes + c * 2;
+                short sample = (short) ((pcm[pos] & 0xFF) | (pcm[pos + 1] << 8));
+                sum += sample;
+            }
+            short avg = (short) Math.max(-32768, Math.min(32767, sum / channels));
+            mono[i * 2] = (byte) (avg & 0xFF);
+            mono[i * 2 + 1] = (byte) ((avg >> 8) & 0xFF);
+        }
+        return mono;
+    }
+
     public static void playSound(SoundEntry se) {
         if (se.pcmData == null || se.pcmData.length == 0 || se.sampleRate <= 0) return;
         new Thread(() -> {
@@ -217,9 +344,8 @@ public class GenrlEditor {
         }).start();
     }
 
-    public static void exportWav(SoundEntry se, File outFile) throws IOException {
-        int dataSize = se.pcmData.length;
-        int sampleRate = se.sampleRate;
+    public static void writeWavFile(byte[] pcmMono16, int sampleRate, File outFile) throws IOException {
+        int dataSize = pcmMono16.length;
         int byteRate = sampleRate * 2;
 
         ByteBuffer header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
@@ -239,49 +365,17 @@ public class GenrlEditor {
 
         try (FileOutputStream fos = new FileOutputStream(outFile)) {
             fos.write(header.array());
-            fos.write(se.pcmData);
+            fos.write(pcmMono16);
         }
     }
 
-    public static void importWav(SoundEntry se, byte[] wavBytes) throws IOException {
-        if (wavBytes.length < 44) throw new IOException("File WAV terlalu kecil");
-        ByteBuffer bb = ByteBuffer.wrap(wavBytes).order(ByteOrder.LITTLE_ENDIAN);
-        String riff = new String(wavBytes, 0, 4, StandardCharsets.US_ASCII);
-        String wave = new String(wavBytes, 8, 4, StandardCharsets.US_ASCII);
-        if (!riff.equals("RIFF") || !wave.equals("WAVE")) {
-            throw new IOException("Bukan file WAV yang valid");
-        }
+    public static void exportWav(SoundEntry se, File outFile) throws IOException {
+        writeWavFile(se.pcmData, se.sampleRate, outFile);
+    }
 
-        int pos = 12;
-        int channels = 0, sampleRate = 0, bitsPerSample = 0, audioFormat = 0;
-        byte[] pcm = null;
-
-        while (pos + 8 <= wavBytes.length) {
-            String chunkId = new String(wavBytes, pos, 4, StandardCharsets.US_ASCII);
-            int chunkSize = bb.getInt(pos + 4);
-            int dataPos = pos + 8;
-
-            if (chunkId.equals("fmt ") && chunkSize >= 16) {
-                audioFormat = bb.getShort(dataPos) & 0xFFFF;
-                channels = bb.getShort(dataPos + 2) & 0xFFFF;
-                sampleRate = bb.getInt(dataPos + 4);
-                bitsPerSample = bb.getShort(dataPos + 14) & 0xFFFF;
-            } else if (chunkId.equals("data")) {
-                int len = Math.min(chunkSize, wavBytes.length - dataPos);
-                pcm = new byte[len];
-                System.arraycopy(wavBytes, dataPos, pcm, 0, len);
-                break;
-            }
-            pos = dataPos + chunkSize + (chunkSize % 2);
-        }
-
-        if (pcm == null) throw new IOException("Chunk 'data' tidak ditemukan di WAV");
-        if (audioFormat != 1 || channels != 1 || bitsPerSample != 16) {
-            throw new IOException("WAV wajib berformat: PCM 16-bit, Mono (1 channel).");
-        }
-
-        se.pcmData = pcm;
-        se.sampleRate = sampleRate;
+    public static void applyDecodedAudio(SoundEntry se, DecodedAudio audio) {
+        se.pcmData = audio.pcmMono16;
+        se.sampleRate = audio.sampleRate;
         se.loopOffset = -1;
         se.modified = true;
     }
