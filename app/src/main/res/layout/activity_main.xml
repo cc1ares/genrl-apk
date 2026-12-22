@@ -28,7 +28,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal"
-        android:paddingBottom="8dp">
+        android:paddingBottom="6dp">
 
         <Button
             android:id="@+id/btnLoad"
@@ -48,6 +48,33 @@
             android:text="Simpan"
             android:backgroundTint="#00C853"
             android:textColor="#000000" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingBottom="8dp">
+
+        <Button
+            android:id="@+id/btnConvertWav"
+            android:layout_width="0dp"
+            android:layout_height="40dp"
+            android:layout_weight="1"
+            android:text="MP3 → WAV"
+            android:backgroundTint="#7E57C2"
+            android:textColor="#FFFFFF" />
+
+        <Button
+            android:id="@+id/btnImportFolder"
+            android:layout_width="0dp"
+            android:layout_height="40dp"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:text="Import 1 Folder"
+            android:backgroundTint="#FB8C00"
+            android:textColor="#000000"
+            android:visibility="gone" />
     </LinearLayout>
 
     <LinearLayout
